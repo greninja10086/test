@@ -1,0 +1,111 @@
+name: Add Bookmark from Issue
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  add-bookmark:
+    if: github.actor == 'greninja10086' && startsWith(github.event.issue.title, '[ADD]')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
+      - name: Update index.html
+        env:
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          python3 - <<'EOF'
+          import html, os, re, sys
+
+          raw_title = os.environ.get("ISSUE_TITLE", "").strip()
+          title = re.sub(r'^\[ADD\]\s*', '', raw_title).strip()
+          body = os.environ.get("ISSUE_BODY", "")
+
+          url_m = re.search(r'(?im)^url:\s*(\S+)', body)
+          cat_m = re.search(r'(?im)^category:\s*(.+)$', body)
+
+          if not title or not url_m:
+              print("缺少标题或 url")
+              sys.exit(1)
+
+          url = url_m.group(1).strip()
+          if not re.match(r'^https?://', url, re.I):
+              print("url 必须以 http:// 或 https:// 开头")
+              sys.exit(1)
+
+          category = cat_m.group(1).strip() if cat_m else "杂项"
+
+          safe_title = html.escape(title, quote=True)
+          safe_url = html.escape(url, quote=True)
+          safe_cat = html.escape(category, quote=True)
+          new_link = f'<a class="link-item" href="{safe_url}" target="_blank" rel="noopener noreferrer">{safe_title}</a>'
+
+          with open("index.html", "r", encoding="utf-8") as f:
+              content = f.read()
+
+          pattern = re.compile(
+              r'(<h2 class="card-title">' + re.escape(safe_cat) + r'</h2>\s*<div class="links">.*?)(</div>\s*</section>)',
+              re.S
+          )
+                    if pattern.search(content):
+              content = pattern.sub(lambda m: m.group(1) + new_link + m.group(2), content, count=1)
+          else:
+              new_card = (
+                  f'      <section class="card"><h2 class="card-title">{safe_cat}</h2>'
+                  f'<div class="links">{new_link}</div></section>\n    </main>'
+              )
+              content, n = re.subn(r'([ \t]*</main>)', lambda m: new_card, content, count=1)
+              if n == 0:
+                  print("未找到 </main> 标签")
+                  sys.exit(1)
+
+          with open("index.html", "w", encoding="utf-8") as f:
+              f.write(content)
+
+          print(f"已写入 [{category}] {title} -> {url}")
+          EOF
+
+      - name: Commit and Push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add index.html
+          git diff --cached --quiet && exit 0
+          git commit -m "feat: add bookmark"
+          git push
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          echo "${{ secrets.VPS_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy Website
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+        run: |
+          PORT="${VPS_PORT:-22}"
+          ssh -i ~/.ssh/id_rsa -o IdentitiesOnly=yes -o BatchMode=yes -p "$PORT" "$VPS_USER@$VPS_HOST" "mkdir -p /var/www/html"
+          rsync -avz --delete \
+            -e "ssh -i ~/.ssh/id_rsa -o IdentitiesOnly=yes -o BatchMode=yes -p $PORT" \
+            --exclude='.git' \
+            ./ "$VPS_USER@$VPS_HOST:/var/www/html/"
+                  - name: Close Issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh issue close "$ISSUE_NUMBER" --comment "已添加到导航页并自动部署到 VPS。"
